@@ -376,7 +376,7 @@ msg_multipart_t *msg_multipart_parse(su_home_t *home,
   msg_multipart_t *mp = NULL, *all = NULL, **mmp = &all;
   /* Dummy msg object */
   msg_t msg[1] = {{{ SU_HOME_INIT(msg) }}};
-  size_t len, m, blen;
+  size_t len, m, blen, preamble_len;
   char *boundary, *p, *next, save;
   char *b, *end;
   msg_param_t param;
@@ -396,7 +396,7 @@ msg_multipart_t *msg_multipart_parse(su_home_t *home,
     boundary = msg_multipart_search_boundary(msg_home(msg), p, len);
 
   if (!boundary)
-    return NULL;
+    goto fail;
 
   m = strlen(boundary) - 2, blen = m - 1;
 
@@ -410,16 +410,20 @@ msg_multipart_t *msg_multipart_parse(su_home_t *home,
       b = p, p = p + m - 1;
   }
   else {
-    su_home_deinit(msg_home(msg));
-    return NULL;
+    goto fail;
   }
+
+  /* The preamble ends where the first delimiter starts */
+  preamble_len = b - pl->pl_data;
 
   /* Split multipart into parts */
   for (;;) {
-    while (p[0] == ' ')
+    while (p < end && p[0] == ' ')
       p++;
-
-    p += p[0] == '\r' ? 1 + (p[1] == '\n') : (p[0] == '\n');
+    if (p < end && p[0] == '\r')
+      p++;
+    if (p < end && p[0] == '\n')
+      p++;
 
     len = end - p;
 
@@ -443,37 +447,26 @@ msg_multipart_t *msg_multipart_parse(su_home_t *home,
 
 	*b = '\0';
     mp->mp_common->h_len = p - b;
-	b += strlen(boundary) - 2;
     mp->mp_common->h_data = b;
 
     /* .. and body-part here */
     mp->mp_data = p;
     mp->mp_len = next - p;
 
-    if (next[m] == '-' && next[m + 1] == '-') {
+    if (end - (next + m) >= 2 && next[m] == '-' && next[m + 1] == '-') {
       /* We found close-delimiter */
       assert(mp);
       if (!mp)
 		  break;			/* error */
-      /* The close-delimiter keeps the whole delimiter, transport-padding
-       * and epilogue. Copy them before the delimiter's first byte is
-       * overwritten below to terminate the last body-part; pointing into
-       * the buffer past that byte lost the delimiter and made the payload
-       * run past the end of the buffer. */
-      size_t clen = end - next;
-      char *cdata;
-
       mp->mp_close_delim = (msg_payload_t *)
-		  msg_header_alloc(msg_home(msg), msg_payload_class, clen + 1);
+		  msg_header_alloc(msg_home(msg), msg_payload_class, 0);
       if (!mp->mp_close_delim)
 		  break;			/* error */
-      cdata = MSG_HEADER_DATA((msg_header_t *)mp->mp_close_delim);
-      memcpy(cdata, next, clen);
-      cdata[clen] = '\0';
-      mp->mp_close_delim->pl_data = cdata;
-      mp->mp_close_delim->pl_len = clen;
+      /* Include also transport-padding and epilogue in the close-delimiter */
 	  *next = '\0';
-
+      mp->mp_close_delim->pl_len = p + len - next;
+      mp->mp_close_delim->pl_data = next;
+	  
       break;
     }
 
@@ -481,13 +474,14 @@ msg_multipart_t *msg_multipart_parse(su_home_t *home,
   }
 
   if (!mp || !mp->mp_close_delim) {
-    su_home_deinit(msg_home(msg));
     /* Delimiter error */
-    return NULL;
+    goto fail;
   }
 
   /* Parse each part */
   for (mp = all; mp; mp = mp->mp_next) {
+    issize_t n;
+
     msg->m_object = (msg_pub_t *)mp; p = mp->mp_data; next = p + mp->mp_len;
 
     if (msg->m_tail)
@@ -499,26 +493,32 @@ msg_multipart_t *msg_multipart_parse(su_home_t *home,
 
     save = *next; *next = '\0';	/* NUL-terminate this part */
 
-    for (len = next - p; len > 0; len -= m, p += m) {
+    for (len = next - p; len > 0; len -= n, p += n) {
       if (IS_CRLF(p[0])) {
-	m = msg_extract_separator(msg, (msg_pub_t*)mp, p, len, 1);
-	assert(m > 0);
+	n = msg_extract_separator(msg, (msg_pub_t*)mp, p, len, 1);
+	if (n <= 0 || (size_t)n > len) {
+	  *next = save;
+	  goto fail;
+	}
 
-	p += m; len -= m;
+	p += n; len -= n;
 
 	if (len > 0) {
-	  m = msg_extract_payload(msg, (msg_pub_t*)mp, NULL, len, p, len, 1);
-	  assert(m > 0);
-	  assert(len == m);
+	  n = msg_extract_payload(msg, (msg_pub_t*)mp, NULL, len, p, len, 1);
+	  if (n <= 0 || (size_t)n != len) {
+	    *next = save;
+	    goto fail;
+	  }
 	}
 	break;
       }
 
-      m = msg_extract_header(msg, (msg_pub_t*)mp, p, len, 1);
+      n = msg_extract_header(msg, (msg_pub_t*)mp, p, len, 1);
 
-      if (m <= 0) {
-	assert(m > 0);
-	/* Xyzzy */
+      /* A part that cannot be parsed fails the whole multipart */
+      if (n <= 0 || (size_t)n > len) {
+	*next = save;
+	goto fail;
       }
     }
 
@@ -550,12 +550,20 @@ msg_multipart_t *msg_multipart_parse(su_home_t *home,
     }
   }
 
-  msg_fragment_clear(pl->pl_common);
-  pl->pl_len = all->mp_data - (char *)pl->pl_data;
+  if (su_home_move(home, msg_home(msg)) < 0)
+    goto fail;
+  su_home_deinit(msg_home(msg));
 
-  su_home_move(home, msg_home(msg)); su_home_deinit(msg_home(msg));
+  /* Leave only the preamble in the payload */
+  msg_fragment_clear(pl->pl_common);
+  pl->pl_len = preamble_len;
 
   return all;
+
+ fail:
+  su_home_deinit(msg_home(msg));
+
+  return NULL;
 }
 
 /**Add all missing parts to the multipart.
@@ -855,6 +863,10 @@ issize_t msg_multipart_d(su_home_t *home, msg_header_t *h, char *s, isize_t slen
 
   mp = msg_multipart_parse(tmphome, NULL, pl);
 
+  /* Move before copying, so a failed move leaves the header untouched */
+  if (mp && su_home_move(home, tmphome) < 0)
+    mp = NULL;
+
   if (mp) {
     *result = *mp;
 
@@ -862,9 +874,7 @@ issize_t msg_multipart_d(su_home_t *home, msg_header_t *h, char *s, isize_t slen
       result->mp_common->h_succ->sh_prev =
 	&result->mp_common->h_succ;
 
-    su_free(tmphome, mp);
-
-    su_home_move(home, tmphome);
+    su_free(home, mp);
   }
 
   su_home_deinit(tmphome);
