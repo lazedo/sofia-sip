@@ -1,3 +1,10 @@
+sofia-sip (2.13.21-1) unstable; urgency=medium
+
+  * FREE-190 sync sofia-sip with the fixes since 2.13.20 (upstream release 1.13.20)
+  * FREE-189 handle malformed multipart SIP bodies without aborting or stalling FreeSWITCH
+
+ -- 2600Hz <engineering@2600hz.com>  Wed, 09 Dec 2026 11:10:21 +0000
+
 sofia-sip (2.13.20-1) unstable; urgency=medium
 
   * FREE-184 parse unknown methods shorter than a known one as unknown
