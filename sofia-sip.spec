@@ -1,5 +1,5 @@
 Name:           sofia-sip
-Version:        2.13.20
+Version:        2.13.21
 Release:        1%{?dist}
 Summary:        Sofia SIP User-Agent library
 
@@ -107,6 +107,9 @@ find . -name installdox -delete
 #%{_mandir}/man1/*.1*
 
 %changelog
+* Wed Dec 09 2026 2600Hz <engineering@2600hz.com> - 2.13.21-1
+- FREE-190 sync sofia-sip with the fixes since 2.13.20 (upstream release 1.13.20)
+- FREE-189 handle malformed multipart SIP bodies without aborting or stalling FreeSWITCH
 * Wed Dec 02 2026 2600Hz <engineering@2600hz.com> - 2.13.20-1
 - FREE-184 parse unknown methods shorter than a known one as unknown
 * Wed Nov 04 2026 2600Hz <engineering@2600hz.com> - 2.13.19-1
